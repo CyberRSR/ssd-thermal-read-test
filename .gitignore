@@ -1,0 +1,6 @@
+.vs/
+bin/
+obj/
+release-assets/
+*.user
+*.suo
