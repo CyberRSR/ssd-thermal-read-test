@@ -6,6 +6,7 @@
 
 #define CHART_CLASS_NAME L"SsdThermalChart"
 #define CHART_MAX(a, b) ((a) > (b) ? (a) : (b))
+#define CHART_MAX_VISIBLE_SENSORS 12
 
 typedef struct {
     ChartHistory *history;
@@ -16,6 +17,17 @@ typedef struct {
     ChartHistory *history;
     BOOL temperature;
 } ChartCreate;
+
+typedef struct {
+    const ChartSample *sample;
+    UINT sensorIndex;
+} SensorReference;
+
+static const COLORREF g_sensorColors[] = {
+    RGB(255, 174, 66), RGB(64, 190, 255), RGB(110, 220, 120), RGB(210, 120, 255),
+    RGB(255, 105, 145), RGB(255, 230, 80), RGB(70, 220, 190), RGB(255, 135, 70),
+    RGB(130, 160, 255), RGB(190, 220, 100), RGB(240, 130, 220), RGB(100, 200, 230)
+};
 
 void chart_history_reset(ChartHistory *history)
 {
@@ -64,6 +76,89 @@ static void format_time(double seconds, WCHAR *text, SIZE_T length)
     }
 }
 
+static UINT collect_sensor_references(const ChartHistory *history, SensorReference *references)
+{
+    const ChartSample *latest;
+    UINT index;
+    UINT count = 0;
+
+    if (history->count == 0) {
+        return 0;
+    }
+    latest = chart_history_at(history, history->count - 1);
+    for (index = 0; index < latest->sensorCount && count < CHART_MAX_VISIBLE_SENSORS; ++index) {
+        if (latest->sensors[index].valid) {
+            references[count].sample = latest;
+            references[count].sensorIndex = index;
+            ++count;
+        }
+    }
+    return count;
+}
+
+static void draw_legend_item(HDC dc, int x, int y, int width, COLORREF color, int penStyle,
+                             const WCHAR *text, UINT dpi)
+{
+    HPEN pen = CreatePen(penStyle, 2, color);
+    HPEN oldPen = (HPEN)SelectObject(dc, pen);
+    RECT textRect;
+    INT lineY = y + MulDiv(7, dpi, 96);
+
+    MoveToEx(dc, x, lineY, NULL);
+    LineTo(dc, x + MulDiv(18, dpi, 96), lineY);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+    SetTextColor(dc, color);
+    textRect.left = x + MulDiv(24, dpi, 96);
+    textRect.top = y;
+    textRect.right = x + width;
+    textRect.bottom = y + MulDiv(17, dpi, 96);
+    DrawTextW(dc, text, -1, &textRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+static void draw_legends(ChartWindow *window, HDC dc, const RECT *plot, const SensorReference *references,
+                         UINT referenceCount, UINT dpi)
+{
+    int width = plot->right - plot->left;
+    int columns = window->temperature ? (referenceCount > 6 ? 3 : (referenceCount > 2 ? 2 : 1)) : 2;
+    int rows;
+    int itemWidth;
+    UINT index;
+
+    if (columns < 1) {
+        columns = 1;
+    }
+    itemWidth = width / columns;
+    rows = window->temperature ? (int)((referenceCount + columns - 1) / columns) : 2;
+    if (rows < 1) {
+        rows = 1;
+    }
+
+    if (window->temperature) {
+        for (index = 0; index < referenceCount; ++index) {
+            const TemperatureSensor *sensor = &references[index].sample->sensors[references[index].sensorIndex];
+            WCHAR text[128];
+            int row = (int)index % rows;
+            int column = (int)index / rows;
+            StringCchPrintfW(text, ARRAYSIZE(text), L"%s: %d °C", sensor->label, sensor->value);
+            draw_legend_item(dc, plot->left + column * itemWidth,
+                             plot->top + row * MulDiv(18, dpi, 96), itemWidth,
+                             g_sensorColors[index % ARRAYSIZE(g_sensorColors)], PS_SOLID, text, dpi);
+        }
+        draw_legend_item(dc, plot->left, plot->top + rows * MulDiv(18, dpi, 96), itemWidth,
+                         RGB(255, 75, 85), PS_DOT, L"Порог температуры", dpi);
+    } else {
+        draw_legend_item(dc, plot->left, plot->top, itemWidth, RGB(40, 205, 240), PS_SOLID,
+                         L"Скорость чтения", dpi);
+        draw_legend_item(dc, plot->left + itemWidth, plot->top, itemWidth, RGB(135, 145, 155), PS_DOT,
+                         L"Базовая скорость", dpi);
+        draw_legend_item(dc, plot->left, plot->top + MulDiv(18, dpi, 96), itemWidth,
+                         RGB(255, 174, 66), PS_SOLID, L"Падение скорости", dpi);
+        draw_legend_item(dc, plot->left + itemWidth, plot->top + MulDiv(18, dpi, 96), itemWidth,
+                         RGB(255, 75, 85), PS_SOLID, L"Падение при высокой температуре", dpi);
+    }
+}
+
 static void chart_paint(ChartWindow *window, HWND hwnd)
 {
     PAINTSTRUCT paint;
@@ -86,10 +181,13 @@ static void chart_paint(ChartWindow *window, HWND hwnd)
     HPEN baselinePen;
     HPEN oldPen;
     const ChartSample *latest = NULL;
+    SensorReference references[CHART_MAX_VISIBLE_SENSORS];
+    UINT referenceCount = 0;
     double minimum = 0;
     double maximum = 0;
     double timeMinimum = 0;
     double timeMaximum = 60;
+    double timeOrigin = 0;
     WCHAR title[160];
     WCHAR value[96];
     UINT index;
@@ -113,38 +211,50 @@ static void chart_paint(ChartWindow *window, HWND hwnd)
     DeleteObject(background);
 
     gridPen = CreatePen(PS_SOLID, 1, RGB(48, 58, 70));
-    linePen = CreatePen(PS_SOLID, 2, window->temperature ? RGB(255, 174, 66) : RGB(40, 205, 240));
+    linePen = CreatePen(PS_SOLID, 2, RGB(40, 205, 240));
     dropPen = CreatePen(PS_SOLID, 2, RGB(255, 174, 66));
     thermalPen = CreatePen(PS_SOLID, 2, RGB(255, 75, 85));
     thresholdPen = CreatePen(PS_DOT, 1, RGB(255, 75, 85));
     baselinePen = CreatePen(PS_DOT, 1, RGB(135, 145, 155));
 
     plot.left = MulDiv(64, dpi, 96);
-    plot.top = MulDiv(42, dpi, 96);
     plot.right = width - MulDiv(18, dpi, 96);
-    plot.bottom = height - MulDiv(30, dpi, 96);
-
     if (window->history->count != 0) {
         latest = chart_history_at(window->history, window->history->count - 1);
-        timeMinimum = chart_history_at(window->history, 0)->time;
-        timeMaximum = latest->time;
-        if (timeMaximum < timeMinimum + 60) {
-            timeMaximum = timeMinimum + 60;
+        timeOrigin = chart_history_at(window->history, 0)->time;
+        timeMinimum = 0;
+        timeMaximum = latest->time - timeOrigin;
+        if (timeMaximum < 60) {
+            timeMaximum = 60;
         }
     }
+    if (window->temperature) {
+        referenceCount = collect_sensor_references(window->history, references);
+    }
+    plot.top = MulDiv(window->temperature ? 64 : 66, dpi, 96);
+    if (window->temperature && referenceCount > 6) {
+        plot.top += MulDiv(18, dpi, 96);
+    }
+    plot.bottom = height - MulDiv(30, dpi, 96);
 
     if (window->temperature) {
         int minimumTemperature = 1000;
         int maximumTemperature = -1000;
-        StringCchCopyW(title, ARRAYSIZE(title), L"Температура SSD (максимум по дискам тома)");
+        StringCchCopyW(title, ARRAYSIZE(title), L"Температура SSD");
+        StringCchCatW(title, ARRAYSIZE(title),
+                      window->history->count != 0 ? L" — все датчики" : L" — датчики появятся после опроса");
         for (index = 0; index < window->history->count; ++index) {
             const ChartSample *sample = chart_history_at(window->history, index);
-            if (sample->temperatureValid) {
-                if (sample->temperature < minimumTemperature) {
-                    minimumTemperature = sample->temperature;
-                }
-                if (sample->temperature > maximumTemperature) {
-                    maximumTemperature = sample->temperature;
+            UINT sensorIndex;
+            for (sensorIndex = 0; sensorIndex < sample->sensorCount; ++sensorIndex) {
+                if (sample->sensors[sensorIndex].valid) {
+                    int sensorValue = sample->sensors[sensorIndex].value;
+                    if (sensorValue < minimumTemperature) {
+                        minimumTemperature = sensorValue;
+                    }
+                    if (sensorValue > maximumTemperature) {
+                        maximumTemperature = sensorValue;
+                    }
                 }
             }
         }
@@ -156,7 +266,7 @@ static void chart_paint(ChartWindow *window, HWND hwnd)
         maximum = CHART_MAX(minimum + 20, ceil((maximumTemperature + 5) / 10.0) * 10.0);
         maximum = CHART_MAX(maximum, (double)window->history->temperatureThreshold + 5);
         if (latest != NULL && latest->temperatureValid) {
-            StringCchPrintfW(value, ARRAYSIZE(value), L"%d °C", latest->temperature);
+            StringCchPrintfW(value, ARRAYSIZE(value), L"Максимум: %d °C", latest->temperature);
         } else {
             StringCchCopyW(value, ARRAYSIZE(value), L"Нет данных");
         }
@@ -180,12 +290,13 @@ static void chart_paint(ChartWindow *window, HWND hwnd)
         StringCchCatW(title, ARRAYSIZE(title), L" — ПАДЕНИЕ ПРИ ВЫСОКОЙ ТЕМПЕРАТУРЕ");
     }
     SetTextColor(dc, latest != NULL && latest->thermalDrop ? RGB(255, 75, 85) : RGB(225, 232, 240));
-    RECT titleRect = {MulDiv(12, dpi, 96), MulDiv(10, dpi, 96), plot.right - MulDiv(150, dpi, 96),
-                      MulDiv(34, dpi, 96)};
+    RECT titleRect = {MulDiv(12, dpi, 96), MulDiv(8, dpi, 96), plot.right - MulDiv(170, dpi, 96),
+                      MulDiv(28, dpi, 96)};
     DrawTextW(dc, title, -1, &titleRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-    RECT valueRect = {plot.right - MulDiv(155, dpi, 96), MulDiv(10, dpi, 96), plot.right,
-                      MulDiv(34, dpi, 96)};
+    RECT valueRect = {plot.right - MulDiv(175, dpi, 96), MulDiv(8, dpi, 96), plot.right,
+                      MulDiv(28, dpi, 96)};
     DrawTextW(dc, value, -1, &valueRect, DT_RIGHT | DT_SINGLELINE);
+    draw_legends(window, dc, &plot, references, referenceCount, dpi);
 
     oldPen = (HPEN)SelectObject(dc, gridPen);
     SetTextColor(dc, RGB(155, 168, 180));
@@ -198,9 +309,9 @@ static void chart_paint(ChartWindow *window, HWND hwnd)
         if (window->temperature) {
             StringCchPrintfW(label, ARRAYSIZE(label), L"%.0f °C", axisValue);
         } else if (maximum >= 1024.0 * 1024.0 * 1024.0) {
-            StringCchPrintfW(label, ARRAYSIZE(label), L"%.1f", axisValue / (1024.0 * 1024.0 * 1024.0));
+            StringCchPrintfW(label, ARRAYSIZE(label), L"%.2f", axisValue / (1024.0 * 1024.0 * 1024.0));
         } else {
-            StringCchPrintfW(label, ARRAYSIZE(label), L"%.0f", axisValue / (1024.0 * 1024.0));
+            StringCchPrintfW(label, ARRAYSIZE(label), L"%.2f", axisValue / (1024.0 * 1024.0));
         }
         RECT labelRect = {0, y - MulDiv(8, dpi, 96), plot.left - MulDiv(7, dpi, 96),
                           y + MulDiv(9, dpi, 96)};
@@ -236,29 +347,59 @@ static void chart_paint(ChartWindow *window, HWND hwnd)
 
     if (window->history->count == 0) {
         SetTextColor(dc, RGB(155, 168, 180));
-        DrawTextW(dc, L"Данные появятся после запуска теста", -1, &plot,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(dc, window->temperature ? L"Опрос температурных датчиков…" : L"Данные появятся после запуска теста",
+                  -1, &plot, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (window->temperature) {
+        UINT referenceIndex;
+        for (referenceIndex = 0; referenceIndex < referenceCount; ++referenceIndex) {
+            HPEN sensorPen = CreatePen(PS_SOLID, 2, g_sensorColors[referenceIndex % ARRAYSIZE(g_sensorColors)]);
+            INT previousX = 0;
+            INT previousY = 0;
+            BOOL havePrevious = FALSE;
+            SelectObject(dc, sensorPen);
+            for (index = 0; index < window->history->count; ++index) {
+                const ChartSample *sample = chart_history_at(window->history, index);
+                const TemperatureSensor *sensor;
+                INT x;
+                INT y;
+                if (references[referenceIndex].sensorIndex >= sample->sensorCount) {
+                    havePrevious = FALSE;
+                    continue;
+                }
+                sensor = &sample->sensors[references[referenceIndex].sensorIndex];
+                if (!sensor->valid) {
+                    havePrevious = FALSE;
+                    continue;
+                }
+                x = plot.left + (INT)((sample->time - timeOrigin) / (timeMaximum - timeMinimum) *
+                                      (plot.right - plot.left));
+                y = plot.bottom - (INT)((sensor->value - minimum) / (maximum - minimum) *
+                                        (plot.bottom - plot.top));
+                if (havePrevious) {
+                    MoveToEx(dc, previousX, previousY, NULL);
+                    LineTo(dc, x, y);
+                }
+                previousX = x;
+                previousY = y;
+                havePrevious = TRUE;
+            }
+            DeleteObject(sensorPen);
+        }
     } else {
         INT previousX = 0;
         INT previousY = 0;
         BOOL havePrevious = FALSE;
         for (index = 0; index < window->history->count; ++index) {
             const ChartSample *sample = chart_history_at(window->history, index);
-            double sampleValue = window->temperature ? sample->temperature : sample->speed;
-            INT x;
-            INT y;
-            if (window->temperature && !sample->temperatureValid) {
-                continue;
-            }
-            x = plot.left + (INT)((sample->time - timeMinimum) / (timeMaximum - timeMinimum) *
-                                  (plot.right - plot.left));
-            y = plot.bottom - (INT)((sampleValue - minimum) / (maximum - minimum) *
-                                    (plot.bottom - plot.top));
+            INT x = plot.left + (INT)((sample->time - timeOrigin) / (timeMaximum - timeMinimum) *
+                                      (plot.right - plot.left));
+            INT y = plot.bottom - (INT)((sample->speed - minimum) / (maximum - minimum) *
+                                        (plot.bottom - plot.top));
             if (havePrevious) {
                 HPEN segmentPen = linePen;
                 if (sample->thermalDrop) {
                     segmentPen = thermalPen;
-                } else if (!window->temperature && sample->speedDrop) {
+                } else if (sample->speedDrop) {
                     segmentPen = dropPen;
                 }
                 SelectObject(dc, segmentPen);

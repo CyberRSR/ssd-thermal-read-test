@@ -69,8 +69,10 @@ typedef struct {
     int currentTemperature;
     int maximumTemperature;
     BOOL temperatureValid;
+    TemperatureReading temperatureReading;
     WCHAR lastError[512];
     ULONGLONG nextIdleTemperature;
+    LARGE_INTEGER nextIdleSample;
 } App;
 
 static App g_app;
@@ -216,18 +218,17 @@ static void start_scan(void)
 
 static void update_temperature(void)
 {
-    int temperature = 0;
-
     g_app.temperatureValid = FALSE;
+    ZeroMemory(&g_app.temperatureReading, sizeof(g_app.temperatureReading));
     if (g_app.temperatureMonitorOpen) {
-        g_app.temperatureValid = temperature_monitor_read(&g_app.temperatureMonitor, &temperature,
+        g_app.temperatureValid = temperature_monitor_read(&g_app.temperatureMonitor, &g_app.temperatureReading,
                                                            g_app.temperatureDetails,
                                                            ARRAYSIZE(g_app.temperatureDetails)) != 0;
     }
     if (g_app.temperatureValid) {
-        g_app.currentTemperature = temperature;
-        if (g_app.maximumTemperature < -999 || temperature > g_app.maximumTemperature) {
-            g_app.maximumTemperature = temperature;
+        g_app.currentTemperature = g_app.temperatureReading.maximum;
+        if (g_app.maximumTemperature < -999 || g_app.currentTemperature > g_app.maximumTemperature) {
+            g_app.maximumTemperature = g_app.currentTemperature;
         }
     } else if (!g_app.temperatureMonitorOpen) {
         StringCchCopyW(g_app.temperatureDetails, ARRAYSIZE(g_app.temperatureDetails), g_app.temperatureError);
@@ -252,8 +253,33 @@ static void drive_changed(void)
                                                               g_app.temperatureError,
                                                               ARRAYSIZE(g_app.temperatureError)) != 0;
     g_app.maximumTemperature = -1000;
+    chart_history_reset(&g_app.history);
+    g_app.nextIdleSample.QuadPart = 0;
     update_temperature();
+    InvalidateRect(g_app.temperatureChart, NULL, FALSE);
     start_scan();
+}
+
+static void add_idle_temperature_sample(void)
+{
+    LARGE_INTEGER now;
+    ChartSample sample;
+
+    QueryPerformanceCounter(&now);
+    if (g_app.nextIdleSample.QuadPart != 0 && now.QuadPart < g_app.nextIdleSample.QuadPart) {
+        return;
+    }
+    g_app.nextIdleSample.QuadPart = now.QuadPart + g_app.frequency.QuadPart;
+    ZeroMemory(&sample, sizeof(sample));
+    sample.time = (double)now.QuadPart / g_app.frequency.QuadPart;
+    sample.temperature = g_app.currentTemperature;
+    sample.temperatureValid = g_app.temperatureValid;
+    sample.sensorCount = g_app.temperatureReading.count;
+    if (sample.sensorCount != 0) {
+        CopyMemory(sample.sensors, g_app.temperatureReading.sensors,
+                   sample.sensorCount * sizeof(sample.sensors[0]));
+    }
+    chart_history_add(&g_app.history, &sample);
 }
 
 static void update_stats(void)
@@ -317,6 +343,11 @@ static void add_sample(void)
     sample.speed = g_app.currentSpeed;
     sample.temperature = g_app.currentTemperature;
     sample.temperatureValid = g_app.temperatureValid;
+    sample.sensorCount = g_app.temperatureReading.count;
+    if (sample.sensorCount != 0) {
+        CopyMemory(sample.sensors, g_app.temperatureReading.sensors,
+                   sample.sensorCount * sizeof(sample.sensors[0]));
+    }
 
     average = sample.speed;
     averageCount = 1;
@@ -423,6 +454,7 @@ static void start_test(void)
     g_app.dropPercent = 0;
     g_app.maximumTemperature = -1000;
     g_app.lastError[0] = L'\0';
+    g_app.nextIdleSample.QuadPart = 0;
     g_app.running = TRUE;
     g_app.stopping = FALSE;
     update_temperature();
@@ -472,6 +504,8 @@ static void on_timer(void)
     } else if (GetTickCount64() >= g_app.nextIdleTemperature) {
         g_app.nextIdleTemperature = GetTickCount64() + 2000;
         update_temperature();
+        add_idle_temperature_sample();
+        InvalidateRect(g_app.temperatureChart, NULL, FALSE);
         if (!g_app.scanning) {
             set_status(g_app.temperatureDetails);
         }
@@ -552,9 +586,10 @@ static void create_controls(void)
     g_app.speedChart = chart_create(g_app.instance, g_app.window, &g_app.history, FALSE);
     g_app.temperatureChart = chart_create(g_app.instance, g_app.window, &g_app.history, TRUE);
 
-    const DWORD blocks[] = {65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608};
+    const DWORD blocks[] = {65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456};
     const WCHAR *blockNames[] = {L"64 КиБ", L"128 КиБ", L"256 КиБ", L"512 КиБ",
-                                 L"1 МиБ", L"2 МиБ", L"4 МиБ", L"8 МиБ"};
+                                 L"1 МиБ", L"2 МиБ", L"4 МиБ", L"8 МиБ", L"16 МиБ", L"32 МиБ", L"64 МиБ", L"128 МиБ",
+                                 L"256 МиБ"};
     for (index = 0; index < (int)ARRAYSIZE(blocks); ++index) {
         LRESULT item = SendDlgItemMessageW(g_app.window, IDC_BLOCK, CB_ADDSTRING, 0, (LPARAM)blockNames[index]);
         SendDlgItemMessageW(g_app.window, IDC_BLOCK, CB_SETITEMDATA, item, blocks[index]);
@@ -688,7 +723,8 @@ static void show_about(void)
         L"Базовая скорость — максимум пятисекундного среднего после 10 секунд прогрева. "
         L"Оранжевый участок означает падение на заданный процент; красный — падение при температуре "
         L"не ниже заданного порога. Это диагностический признак, а не аппаратный флаг троттлинга.\n\n"
-        L"Для RAID-тома показывается максимальная температура среди всех его SSD. "
+        L"Для NVMe отображаются composite и все доступные датчики 1–8 отдельными цветными линиями. "
+        L"Для RAID-тома линии подписаны номером SSD, а порог проверяется по максимальной температуре. "
         L"История — 3600 секунд, только в памяти.",
         APP_TITLE, MB_OK | MB_ICONINFORMATION);
 }

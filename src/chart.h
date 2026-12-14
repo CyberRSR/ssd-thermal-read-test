@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include "temperature.h"
 
 #define CHART_HISTORY_LIMIT 3600
 
@@ -11,6 +12,8 @@ typedef struct {
     BOOL temperatureValid;
     BOOL speedDrop;
     BOOL thermalDrop;
+    TemperatureSensor sensors[TEMPERATURE_MAX_SERIES];
+    UINT sensorCount;
 } ChartSample;
 
 typedef struct {

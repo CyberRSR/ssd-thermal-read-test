@@ -8,7 +8,33 @@ static BOOL temperature_is_valid(int value)
     return value >= -80 && value <= 200;
 }
 
-static BOOL query_standard_temperature(HANDLE handle, STORAGE_PROPERTY_ID property, int *temperature)
+static void reading_add_sensor(TemperatureMonitor *monitor, TemperatureReading *reading, UINT diskIndex,
+                               UINT sensorIndex, int value, const WCHAR *sensorName)
+{
+    TemperatureSensor *sensor;
+
+    if (reading->count >= TEMPERATURE_MAX_SERIES) {
+        return;
+    }
+    sensor = &reading->sensors[reading->count++];
+    sensor->diskIndex = diskIndex;
+    sensor->sensorIndex = sensorIndex;
+    sensor->value = value;
+    sensor->valid = TRUE;
+    if (monitor->count > 1) {
+        StringCchPrintfW(sensor->label, ARRAYSIZE(sensor->label), L"SSD %lu %s",
+                         monitor->disks[diskIndex].diskNumber, sensorName);
+    } else {
+        StringCchCopyW(sensor->label, ARRAYSIZE(sensor->label), sensorName);
+    }
+    if (!reading->maximumValid || value > reading->maximum) {
+        reading->maximum = value;
+        reading->maximumValid = TRUE;
+    }
+}
+
+static BOOL query_standard_temperature(TemperatureMonitor *monitor, TemperatureReading *reading,
+                                       UINT diskIndex, STORAGE_PROPERTY_ID property)
 {
     BYTE buffer[4096];
     STORAGE_PROPERTY_QUERY *query = (STORAGE_PROPERTY_QUERY *)buffer;
@@ -16,14 +42,13 @@ static BOOL query_standard_temperature(HANDLE handle, STORAGE_PROPERTY_ID proper
     DWORD returned = 0;
     UINT index;
     UINT count;
-    int selected = 0;
-    BOOL found = FALSE;
+    UINT found = 0;
 
     ZeroMemory(buffer, sizeof(buffer));
     query->PropertyId = property;
     query->QueryType = PropertyStandardQuery;
-    if (!DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, buffer, sizeof(buffer), buffer,
-                         sizeof(buffer), &returned, NULL) ||
+    if (!DeviceIoControl(monitor->disks[diskIndex].handle, IOCTL_STORAGE_QUERY_PROPERTY, buffer,
+                         sizeof(buffer), buffer, sizeof(buffer), &returned, NULL) ||
         returned < (DWORD)FIELD_OFFSET(STORAGE_TEMPERATURE_DATA_DESCRIPTOR, TemperatureInfo)) {
         return FALSE;
     }
@@ -41,26 +66,24 @@ static BOOL query_standard_temperature(HANDLE handle, STORAGE_PROPERTY_ID proper
     for (index = 0; index < count; ++index) {
         const STORAGE_TEMPERATURE_INFO *info = &descriptor->TemperatureInfo[index];
         int value = info->Temperature;
+        WCHAR name[32];
         if ((USHORT)info->Temperature == STORAGE_TEMPERATURE_VALUE_NOT_REPORTED ||
             !temperature_is_valid(value)) {
             continue;
         }
         if (info->Index == 0) {
-            *temperature = value;
-            return TRUE;
+            StringCchCopyW(name, ARRAYSIZE(name), L"Composite");
+        } else {
+            StringCchPrintfW(name, ARRAYSIZE(name), L"Датчик %u", info->Index);
         }
-        if (!found || value > selected) {
-            selected = value;
-            found = TRUE;
-        }
+        reading_add_sensor(monitor, reading, diskIndex, info->Index, value, name);
+        ++found;
     }
-    if (found) {
-        *temperature = selected;
-    }
-    return found;
+    return found != 0;
 }
 
-static BOOL query_nvme_temperature(HANDLE handle, STORAGE_PROPERTY_ID property, int *temperature)
+static BOOL query_nvme_temperature(TemperatureMonitor *monitor, TemperatureReading *reading, UINT diskIndex,
+                                   STORAGE_PROPERTY_ID property)
 {
     BYTE buffer[FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters) +
                 sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) + 512];
@@ -70,7 +93,10 @@ static BOOL query_nvme_temperature(HANDLE handle, STORAGE_PROPERTY_ID property, 
     DWORD returned = 0;
     const BYTE *data;
     SIZE_T dataBase;
+    UINT index;
     int kelvin;
+    int composite;
+    UINT found = 0;
 
     ZeroMemory(buffer, sizeof(buffer));
     query->PropertyId = property;
@@ -82,8 +108,8 @@ static BOOL query_nvme_temperature(HANDLE handle, STORAGE_PROPERTY_ID property, 
     protocol->ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
     protocol->ProtocolDataLength = 512;
 
-    if (!DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, buffer, sizeof(buffer), buffer,
-                         sizeof(buffer), &returned, NULL) ||
+    if (!DeviceIoControl(monitor->disks[diskIndex].handle, IOCTL_STORAGE_QUERY_PROPERTY, buffer,
+                         sizeof(buffer), buffer, sizeof(buffer), &returned, NULL) ||
         returned < sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR)) {
         return FALSE;
     }
@@ -95,28 +121,45 @@ static BOOL query_nvme_temperature(HANDLE handle, STORAGE_PROPERTY_ID property, 
     protocol = &descriptor->ProtocolSpecificData;
     dataBase = FIELD_OFFSET(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
     if (protocol->ProtocolDataOffset < sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) ||
-        protocol->ProtocolDataLength < 2 || protocol->ProtocolDataOffset > sizeof(buffer) - dataBase - 2) {
+        protocol->ProtocolDataLength < 512 || protocol->ProtocolDataOffset > sizeof(buffer) - dataBase - 512) {
         return FALSE;
     }
     data = (const BYTE *)protocol + protocol->ProtocolDataOffset;
     kelvin = (int)data[0] | ((int)data[1] << 8);
-    *temperature = kelvin - 273;
-    return temperature_is_valid(*temperature);
+    composite = kelvin - 273;
+    if (kelvin != 0 && temperature_is_valid(composite)) {
+        reading_add_sensor(monitor, reading, diskIndex, 0, composite, L"Composite");
+        ++found;
+    }
+
+    for (index = 0; index < 8; ++index) {
+        int sensorKelvin = (int)data[3 + index * 2] | ((int)data[4 + index * 2] << 8);
+        int value = sensorKelvin - 273;
+        WCHAR name[32];
+        if (sensorKelvin == 0 || !temperature_is_valid(value)) {
+            continue;
+        }
+        StringCchPrintfW(name, ARRAYSIZE(name), L"Датчик %u", index + 1);
+        reading_add_sensor(monitor, reading, diskIndex, index + 1, value, name);
+        ++found;
+    }
+    return found != 0;
 }
 
-static BOOL query_disk_temperature(HANDLE handle, int *temperature, const WCHAR **source)
+static BOOL query_disk_temperature(TemperatureMonitor *monitor, TemperatureReading *reading, UINT diskIndex,
+                                   const WCHAR **source)
 {
-    if (handle == INVALID_HANDLE_VALUE) {
+    if (monitor->disks[diskIndex].handle == INVALID_HANDLE_VALUE) {
         return FALSE;
     }
-    if (query_standard_temperature(handle, StorageDeviceTemperatureProperty, temperature) ||
-        query_standard_temperature(handle, StorageAdapterTemperatureProperty, temperature)) {
-        *source = L"Windows";
+    if (query_nvme_temperature(monitor, reading, diskIndex, StorageDeviceProtocolSpecificProperty) ||
+        query_nvme_temperature(monitor, reading, diskIndex, StorageAdapterProtocolSpecificProperty)) {
+        *source = L"NVMe SMART";
         return TRUE;
     }
-    if (query_nvme_temperature(handle, StorageDeviceProtocolSpecificProperty, temperature) ||
-        query_nvme_temperature(handle, StorageAdapterProtocolSpecificProperty, temperature)) {
-        *source = L"NVMe SMART";
+    if (query_standard_temperature(monitor, reading, diskIndex, StorageDeviceTemperatureProperty) ||
+        query_standard_temperature(monitor, reading, diskIndex, StorageAdapterTemperatureProperty)) {
+        *source = L"Windows";
         return TRUE;
     }
     return FALSE;
@@ -127,7 +170,7 @@ BOOL temperature_monitor_open(TemperatureMonitor *monitor, WCHAR driveLetter, WC
 {
     WCHAR path[32];
     HANDLE volume;
-    BYTE buffer[sizeof(VOLUME_DISK_EXTENTS) + 63 * sizeof(DISK_EXTENT)];
+    BYTE buffer[FIELD_OFFSET(VOLUME_DISK_EXTENTS, Extents) + 64 * sizeof(DISK_EXTENT)];
     VOLUME_DISK_EXTENTS *extents = (VOLUME_DISK_EXTENTS *)buffer;
     DWORD returned = 0;
     UINT index;
@@ -188,44 +231,41 @@ BOOL temperature_monitor_open(TemperatureMonitor *monitor, WCHAR driveLetter, WC
     return TRUE;
 }
 
-BOOL temperature_monitor_read(TemperatureMonitor *monitor, int *temperature, WCHAR *details,
+BOOL temperature_monitor_read(TemperatureMonitor *monitor, TemperatureReading *reading, WCHAR *details,
                               SIZE_T detailsLength)
 {
     UINT index;
-    UINT validCount = 0;
-    int maximum = 0;
 
+    ZeroMemory(reading, sizeof(*reading));
     if (details != NULL && detailsLength > 0) {
         details[0] = L'\0';
     }
     for (index = 0; index < monitor->count; ++index) {
-        int value = 0;
         const WCHAR *source = L"";
+        UINT firstSensor = reading->count;
+        UINT sensorIndex;
         WCHAR item[96];
 
-        if (query_disk_temperature(monitor->disks[index].handle, &value, &source)) {
-            StringCchPrintfW(item, ARRAYSIZE(item), L"SSD %lu: %d °C (%s)", monitor->disks[index].diskNumber,
-                             value, source);
-            if (validCount == 0 || value > maximum) {
-                maximum = value;
+        if (query_disk_temperature(monitor, reading, index, &source)) {
+            for (sensorIndex = firstSensor; sensorIndex < reading->count; ++sensorIndex) {
+                const TemperatureSensor *sensor = &reading->sensors[sensorIndex];
+                StringCchPrintfW(item, ARRAYSIZE(item), L"%s: %d °C", sensor->label, sensor->value);
+                if (details != NULL) {
+                    if (details[0] != L'\0') {
+                        StringCchCatW(details, detailsLength, L"  |  ");
+                    }
+                    StringCchCatW(details, detailsLength, item);
+                }
             }
-            ++validCount;
-        } else {
-            StringCchPrintfW(item, ARRAYSIZE(item), L"SSD %lu: нет данных",
-                             monitor->disks[index].diskNumber);
-        }
-        if (details != NULL) {
-            if (index != 0) {
+        } else if (details != NULL) {
+            StringCchPrintfW(item, ARRAYSIZE(item), L"SSD %lu: нет данных", monitor->disks[index].diskNumber);
+            if (details[0] != L'\0') {
                 StringCchCatW(details, detailsLength, L"  |  ");
             }
             StringCchCatW(details, detailsLength, item);
         }
     }
-    if (validCount != 0) {
-        *temperature = maximum;
-        return TRUE;
-    }
-    return FALSE;
+    return reading->maximumValid;
 }
 
 void temperature_monitor_close(TemperatureMonitor *monitor)

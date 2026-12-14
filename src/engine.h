@@ -5,6 +5,8 @@
 
 #define ENGINE_MAX_THREADS 32
 #define ENGINE_MAX_QUEUE_DEPTH 64
+#define ENGINE_MIN_BLOCK_SIZE (64U * 1024U)
+#define ENGINE_MAX_BLOCK_SIZE (256U * 1024U * 1024U)
 
 typedef struct {
     DWORD blockSize;

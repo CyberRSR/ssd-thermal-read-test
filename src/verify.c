@@ -16,7 +16,7 @@ static int verify_run(WCHAR drive)
     ULONGLONG bytes;
     WCHAR error[512];
     WCHAR details[512];
-    int temperature = 0;
+    TemperatureReading reading = {0};
     BOOL temperatureValid;
     BOOL monitorOpen;
     int result = 0;
@@ -36,9 +36,9 @@ static int verify_run(WCHAR drive)
     }
 
     monitorOpen = temperature_monitor_open(&monitor, drive, error, ARRAYSIZE(error));
-    temperatureValid = monitorOpen && temperature_monitor_read(&monitor, &temperature, details, ARRAYSIZE(details));
+    temperatureValid = monitorOpen && temperature_monitor_read(&monitor, &reading, details, ARRAYSIZE(details));
     if (temperatureValid) {
-        printf("Temperature: %d C (maximum across volume disks)\n", temperature);
+        printf("Temperature: %d C (maximum across volume disks)\n", reading.maximum);
     } else {
         printf("Temperature: unavailable\n");
         result = 2;
@@ -78,15 +78,54 @@ static int verify_run(WCHAR drive)
     return result;
 }
 
+static int sensors_run(WCHAR drive)
+{
+    TemperatureMonitor monitor;
+    TemperatureReading reading;
+    WCHAR error[512];
+    WCHAR details[2048];
+    UINT index;
+
+    if (!temperature_monitor_open(&monitor, drive, error, ARRAYSIZE(error))) {
+        printf("Temperature monitor open failed.\n");
+        return 2;
+    }
+    if (!temperature_monitor_read(&monitor, &reading, details, ARRAYSIZE(details))) {
+        printf("No temperature sensors returned.\n");
+        temperature_monitor_close(&monitor);
+        return 2;
+    }
+    printf("Drive %c: physical disks: %u\n", (char)drive, monitor.count);
+    for (index = 0; index < monitor.count; ++index) {
+        printf("  PhysicalDrive%lu\n", monitor.disks[index].diskNumber);
+    }
+    for (index = 0; index < reading.count; ++index) {
+        printf("Sensor %u: disk %u, index %u, %d C\n", index, reading.sensors[index].diskIndex,
+               reading.sensors[index].sensorIndex, reading.sensors[index].value);
+    }
+    temperature_monitor_close(&monitor);
+    printf("SENSORS OK\n");
+    return 0;
+}
+
 int verify_maybe_run(const WCHAR *commandLine)
 {
     const WCHAR prefix[] = L"--verify";
+    const WCHAR sensorsPrefix[] = L"--sensors";
+    BOOL sensorsOnly = FALSE;
     WCHAR drive;
 
-    if (commandLine == NULL || wcsncmp(commandLine, prefix, wcslen(prefix)) != 0) {
+    if (commandLine == NULL) {
         return -1;
     }
-    commandLine += wcslen(prefix);
+    if (wcsncmp(commandLine, sensorsPrefix, wcslen(sensorsPrefix)) == 0) {
+        commandLine += wcslen(sensorsPrefix);
+        sensorsOnly = TRUE;
+    } else if (wcsncmp(commandLine, prefix, wcslen(prefix)) == 0) {
+        commandLine += wcslen(prefix);
+    } else {
+        return -1;
+    }
     while (*commandLine == L' ') {
         ++commandLine;
     }
@@ -97,5 +136,5 @@ int verify_maybe_run(const WCHAR *commandLine)
     if (drive < L'A' || drive > L'Z') {
         return 2;
     }
-    return verify_run(drive);
+    return sensorsOnly ? sensors_run(drive) : verify_run(drive);
 }

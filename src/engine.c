@@ -126,6 +126,7 @@ static BOOL worker_prepare_files(WorkerContext *context)
     Engine *engine = context->engine;
     UINT index;
     UINT validCount = 0;
+    UINT tooSmallCount = 0;
     DWORD lastError = ERROR_FILE_NOT_FOUND;
 
     for (index = 0; index < engine->files.count; ++index) {
@@ -140,8 +141,13 @@ static BOOL worker_prepare_files(WorkerContext *context)
             lastError = GetLastError();
             continue;
         }
-        if (!GetFileSizeEx(handle, &size) || size.QuadPart < (LONGLONG)engine->config.blockSize) {
+        if (!GetFileSizeEx(handle, &size)) {
             lastError = GetLastError();
+            CloseHandle(handle);
+            continue;
+        }
+        if (size.QuadPart < (LONGLONG)engine->config.blockSize) {
+            ++tooSmallCount;
             CloseHandle(handle);
             continue;
         }
@@ -157,7 +163,10 @@ static BOOL worker_prepare_files(WorkerContext *context)
     }
 
     if (validCount == 0) {
-        engine_fail(engine, lastError, L"Не удалось открыть найденные файлы",
+        engine_fail(engine, lastError,
+                    tooSmallCount == engine->files.count
+                        ? L"Все найденные файлы меньше размера блока"
+                        : L"Не удалось открыть найденные файлы",
                     engine->files.items[0].path);
         return FALSE;
     }
@@ -312,8 +321,9 @@ Engine *engine_create(const EngineConfig *config, const FileList *files)
 {
     Engine *engine;
 
-    if (config == NULL || files == NULL || files->count == 0 || config->blockSize < 65536 ||
-        config->blockSize > 8 * 1024 * 1024 ||
+    if (config == NULL || files == NULL || files->count == 0 ||
+        config->blockSize < ENGINE_MIN_BLOCK_SIZE ||
+        config->blockSize > ENGINE_MAX_BLOCK_SIZE ||
         (config->blockSize & (config->blockSize - 1)) != 0 ||
         config->threadCount == 0 || config->threadCount > ENGINE_MAX_THREADS ||
         config->queueDepth == 0 || config->queueDepth > ENGINE_MAX_QUEUE_DEPTH) {
